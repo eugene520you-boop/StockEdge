@@ -1,19 +1,94 @@
 name: StockEdge Daily Scan
+
 on:
   schedule:
     - cron: '0 1 * * *'   # UTC 01:00 = HKT 09:00
   workflow_dispatch:
 
 jobs:
-  scan:
+  health-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: pip install -r requirements.txt
-      - run: python scripts/main.py
+      - name: Run health check
+        run: python -c "from src.utils.health_check import run_health_check; r = run_health_check(); print(r)"
+        continue-on-error: true
+
+  scan:
+    needs: health-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3]
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      
+      - name: Run daily scan (attempt ${{ matrix.attempt }})
+        id: scan
+        continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python scripts/main.py
+          echo "scan_status=$?" >> $GITHUB_OUTPUT
+      
+      - name: Check scan result
+        if: steps.scan.outcome == 'success'
+        run: echo "Scan completed successfully"
+      
+      - name: Send failure alert
+        if: failure() && matrix.attempt == 3
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python -c "
+          from src.utils.alert import send_scan_failure_alert
+          send_scan_failure_alert('GitHub Actions 連續 3 次掃描失敗')
+          "
+      
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-logs-attempt-${{ matrix.attempt }}-${{ github.run_id }}
+          path: |
+            logs/
+            reports/
+          retention-days: 7
+
+  status-report:
+    needs: scan
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Generate status report
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python -c "
+          from src.utils.alert import AlertManager
+          m = AlertManager()
+          print('Status:', m.get_status())
+          "

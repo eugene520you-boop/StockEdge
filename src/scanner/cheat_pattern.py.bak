@@ -1,0 +1,192 @@
+"""
+偷步形態檢測（Cheat Entry / 3C 模式）
+獨立於 VCP 形態，檢測 VCP 形態完成前的早期入場機會
+支援回顧過去 5 個交易日，找出曾經出現嘅偷步機會
+"""
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from config.vcp_params import CHEAT_PATTERN
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+def detect_cheat_entry(df, ticker, rs_rank=50):
+    """
+    偷步形態檢測（Cheat Entry / 3C 模式）
+    
+    檢測今日 + 過去 5 個交易日是否曾經符合偷步條件
+    
+    Returns
+    -------
+    dict or None
+        包含 cheat_date, status 等資訊
+    """
+    if df is None or len(df) < 240:
+        return None
+    
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    
+    close = df['Close']
+    high = df['High']
+    low = df['Low']
+    volume = df['Volume']
+    
+    # 計算 MA
+    ma50 = close.rolling(50).mean()
+    ma200 = close.rolling(200).mean()
+    ma20 = close.rolling(20).mean()
+    
+    if pd.isna(ma50.iloc[-1]) or pd.isna(ma200.iloc[-1]) or pd.isna(ma20.iloc[-1]):
+        return None
+    
+    # 第二階段確認（今日）
+    current = float(close.iloc[-1])
+    if not (current > ma200.iloc[-1] and ma50.iloc[-1] > ma200.iloc[-1]):
+        return None
+    
+    # RS 檢查
+    if rs_rank < CHEAT_PATTERN['min_rs_rank']:
+        return None
+    
+    # Pivot
+    pivot = float(high.rolling(50).max().iloc[-1])
+    
+    # 52週高低點
+    high_52w = float(high.rolling(min(252, len(high))).max().iloc[-1])
+    low_52w = float(low.rolling(min(252, len(low))).min().iloc[-1])
+    
+    # 回顧過去 5 個交易日 + 今日
+    lookback_days = 5
+    results = []
+    
+    for days_ago in range(lookback_days, -1, -1):  # 5, 4, 3, 2, 1, 0
+        idx = len(close) - 1 - days_ago
+        if idx < 200:
+            continue
+        
+        # 當日數據
+        c = float(close.iloc[idx])
+        h = float(high.iloc[idx])
+        l = float(low.iloc[idx])
+        v = float(volume.iloc[idx])
+        m50 = float(ma50.iloc[idx])
+        m200 = float(ma200.iloc[idx])
+        m20 = float(ma20.iloc[idx])
+        
+        # 條件 1: 第二階段
+        if not (c > m200 and m50 > m200):
+            continue
+        
+        # 條件 6: 距 52週高點
+        dist_to_high = (high_52w - c) / high_52w if high_52w > 0 else 999
+        if not (CHEAT_PATTERN['min_distance_to_52w_high'] <= dist_to_high <= CHEAT_PATTERN['max_distance_to_52w_high']):
+            continue
+        
+        # 條件 7: 距 52週低點
+        dist_to_low = (c - low_52w) / low_52w if low_52w > 0 else 0
+        if not (CHEAT_PATTERN['min_distance_to_52w_low'] <= dist_to_low <= CHEAT_PATTERN['max_distance_to_52w_low']):
+            continue
+        
+        # 條件 2: 價格收緊（以當日為基準，向後看 10 日）
+        start_idx = max(0, idx - CHEAT_PATTERN['tight_window'] + 1)
+        high_10d = float(high.iloc[start_idx:idx+1].max())
+        low_10d = float(low.iloc[start_idx:idx+1].min())
+        range_10d = (high_10d - low_10d) / low_10d if low_10d > 0 else 999
+        
+        start_idx_5 = max(0, idx - CHEAT_PATTERN['tight_window_short'] + 1)
+        high_5d = float(high.iloc[start_idx_5:idx+1].max())
+        low_5d = float(low.iloc[start_idx_5:idx+1].min())
+        range_5d = (high_5d - low_5d) / low_5d if low_5d > 0 else 999
+        
+        tight_ok = (range_10d <= CHEAT_PATTERN['tight_threshold'] or 
+                    range_5d <= CHEAT_PATTERN['tight_threshold_short'])
+        if not tight_ok:
+            continue
+        
+        # 條件 3: 成交量乾涸
+        vol_50d = volume.rolling(50).mean()
+        if pd.isna(vol_50d.iloc[idx]) or vol_50d.iloc[idx] <= 0:
+            continue
+        
+        vol_3d_start = max(0, idx - 2)
+        vol_3d_avg = float(volume.iloc[vol_3d_start:idx+1].mean())
+        vol_dry_ratio = vol_3d_avg / float(vol_50d.iloc[idx])
+        
+        if vol_dry_ratio >= CHEAT_PATTERN['volume_dry_threshold']:
+            continue
+        
+        # 條件 4: 距 pivot ≤ 5%
+        dist_to_pivot = (pivot - c) / c if c > 0 else 999
+        if dist_to_pivot > CHEAT_PATTERN['max_distance_to_pivot']:
+            continue
+        
+        # 條件 5: 現價 ≤ MA20 的 103%
+        ma20_dist = (c - m20) / m20 if m20 > 0 else 999
+        if ma20_dist > CHEAT_PATTERN['max_distance_to_ma20']:
+            continue
+        
+        # 條件 10: 前期強勢
+        if len(close) >= 756:
+            close_3y_ago = float(close.iloc[idx - 756]) if idx >= 756 else float(close.iloc[0])
+            prior_gain_3y = (c - close_3y_ago) / close_3y_ago if close_3y_ago > 0 else 0
+        else:
+            prior_gain_3y = (c - float(close.iloc[0])) / float(close.iloc[0]) if float(close.iloc[0]) > 0 else 0
+        
+        if not (CHEAT_PATTERN['min_prior_gain_3y'] <= prior_gain_3y <= CHEAT_PATTERN['max_prior_gain_3y']):
+            continue
+        
+        # 條件 11: 修正幅度
+        recent_high_6m_start = max(0, idx - 125)
+        recent_high_6m = float(high.iloc[recent_high_6m_start:idx+1].max())
+        recent_low_6m = float(low.iloc[recent_high_6m_start:idx+1].min())
+        correction_depth = (recent_high_6m - recent_low_6m) / recent_high_6m if recent_high_6m > 0 else 0
+        
+        if correction_depth > CHEAT_PATTERN['max_correction_depth'] or correction_depth < 0.15:
+            continue
+        
+        # 條件 9: 微型突破
+        recent_high_20d_start = max(0, idx - 19)
+        recent_high_20d = float(high.iloc[recent_high_20d_start:idx+1].max())
+        if c < recent_high_20d * 0.99:
+            continue
+        
+        # 判斷偷步類型
+        cheat_type = 'low_cheat' if dist_to_pivot > 0.03 else 'mid_cheat'
+        
+        # 獲取日期
+        cheat_date = df.index[idx].strftime('%Y-%m-%d') if hasattr(df.index[idx], 'strftime') else str(df.index[idx])[:10]
+        
+        results.append({
+            'days_ago': days_ago,
+            'cheat_date': cheat_date,
+            'cheat_price': round(c, 2),
+            'cheat_type': cheat_type,
+            'pivot': round(pivot, 2),
+            'distance_to_pivot_today': round((pivot - current) / current * 100, 2),
+            'rs_rank': rs_rank,
+            'tight_range': round(min(range_10d, range_5d) * 100, 2),
+            'volume_ratio': round(vol_dry_ratio, 2),
+            'ma20_distance': round(ma20_dist * 100, 2),
+            'prior_gain_3y': round(prior_gain_3y * 100, 1),
+            'correction_depth': round(correction_depth * 100, 1),
+        })
+    
+    if not results:
+        return None
+    
+    # 取最近嘅偷步機會
+    best = results[0]  # results 按 days_ago 由大到小排列，所以 results[0] 是最早嘅
+    
+    # 判斷狀態：如果今日都符合，status=active；否則=missed
+    today_ok = any(r['days_ago'] == 0 for r in results)
+    best['status'] = 'active' if today_ok else 'missed'
+    best['stage'] = 'cheat_entry'
+    best['ticker'] = ticker
+    best['current_price'] = round(current, 2)
+    
+    logger.info(f"  {ticker} CHEAT_ENTRY ({best['cheat_type']}) — {best['cheat_date']} status={best['status']}")
+    
+    return best
